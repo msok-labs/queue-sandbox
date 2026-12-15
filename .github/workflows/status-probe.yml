@@ -1,0 +1,107 @@
+name: Sandbox status probe
+
+on:
+  push:
+    branches: [sandbox-one, sandbox-two]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-status-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Verify sample and publish status
+    if: >-
+      github.repository_id == '1497123982' &&
+      github.event_name == 'push' && github.run_attempt == 1 &&
+      ((github.ref == 'refs/heads/sandbox-one' && github.event.before == '7ba0bea554fff78c9645fdd0882c8378e2197af3') ||
+       (github.ref == 'refs/heads/sandbox-two' && github.event.before == 'b2a66f9b7d093fe0424520791f0bcfe6aa1e6e06'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Verify trusted sample
+        env:
+          REPOSITORY_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PUSH_REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          STATUS_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+
+          CONTEXT = "Sandbox commit status probe"
+          API = "https://api.github.com/repos/msok-labs/queue-sandbox"
+          CASES = {
+              "refs/heads/sandbox-one": (1, "7ba0bea554fff78c9645fdd0882c8378e2197af3", "sandbox-one", "sample-a.txt", b"sample-a\n"),
+              "refs/heads/sandbox-two": (2, "b2a66f9b7d093fe0424520791f0bcfe6aa1e6e06", "sandbox-two", "sample-b.txt", b"sample-b\n"),
+          }
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise urllib.error.HTTPError(req.full_url, code, "Redirect refused", headers, fp)
+
+          def select_scope(env):
+              if (env["REPOSITORY_ID"], env["EVENT_NAME"], env["RUN_ATTEMPT"]) != ("1497123982", "push", "1"):
+                  raise ValueError("Event is outside the probe scope")
+              case = CASES.get(env["PUSH_REF"])
+              if case is None or env["BEFORE_SHA"] != case[1] or not re.fullmatch(r"[0-9a-f]{40}", env["AFTER_SHA"]):
+                  raise ValueError("Push is outside the probe scope")
+              return case
+
+          def validate_pr(pr, case, sha):
+              if not (pr["number"] == case[0] and pr["state"] == "open" and pr["draft"] is True
+                      and pr["auto_merge"] is None and pr["head"]["sha"] == sha
+                      and pr["head"]["ref"] == case[2] and pr["base"]["ref"] == "sandbox-base"
+                      and pr["head"]["repo"]["id"] == 1497123982 and pr["base"]["repo"]["id"] == 1497123982):
+                  raise ValueError("Draft pull request no longer matches the probe")
+
+          def result_for_sample(content, expected):
+              return "success" if content == expected else "failure"
+
+          def main():
+              case = select_scope(os.environ)
+              sha = os.environ["AFTER_SHA"]
+              opener = urllib.request.build_opener(NoRedirect())
+
+              def api(path, payload=None):
+                  headers = {"Accept": "application/vnd.github+json", "User-Agent": "sandbox-status-probe", "X-GitHub-Api-Version": "2022-11-28"}
+                  data = None
+                  if payload is not None:
+                      headers["Authorization"] = "Bearer " + os.environ["STATUS_TOKEN"]
+                      headers["Content-Type"] = "application/json"
+                      data = json.dumps(payload).encode()
+                  request = urllib.request.Request(API + path, data=data, headers=headers)
+                  with opener.open(request, timeout=15) as response:
+                      return json.load(response)
+
+              validate_pr(api(f"/pulls/{case[0]}"), case, sha)
+              sample = api(f"/contents/{case[3]}?ref={sha}")
+              content = base64.b64decode(sample["content"])
+              state = result_for_sample(content, case[4])
+              if any(status["context"] == CONTEXT for status in api(f"/commits/{sha}/statuses?per_page=100")):
+                  raise ValueError("Probe status already exists")
+              validate_pr(api(f"/pulls/{case[0]}"), case, sha)
+              result = api(f"/statuses/{sha}", {"state": state, "context": CONTEXT, "description": "Trusted sample content verified" if state == "success" else "Trusted sample content mismatch"})
+              if result["state"] != state or result["context"] != CONTEXT:
+                  raise ValueError("Status publication did not match the sample result")
+              print("Trusted sample verification: " + state)
+              if state != "success":
+                  raise SystemExit(1)
+
+          if __name__ == "__main__":
+              main()
+          PY
